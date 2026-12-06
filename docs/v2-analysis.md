@@ -15,6 +15,7 @@ Claims are marked **[verified]** when I checked them against a primary source or
 4. Under $5 on Fly.io is achievable: one `shared-cpu-1x` machine with 512 MB in Amsterdam running Phoenix, PostgreSQL and on-demand Lightpanda costs about $4.00/month list price. Fly's docs currently also state a $5 monthly allowance for personal organizations, which would allow the managed Postgres Developer plan as well.
 5. The main efficiency lever is to separate *what is crawled* from *who is interested*: identical search URLs are crawled once and fanned out to all subscribed tenants.
 6. Telegram can carry the whole product: onboarding by deep link, login and configuration through a Mini App, per-listing action buttons, groups and topics for households. No passwords and no e-mail provider are needed.
+7. Rent assessment ("is this rent too high?") is feasible in layers: a nationwide Mietpreisbremse flag and price-per-m² comparison are cheap; a Mietspiegel-based estimate has to be built city by city, because no central machine-readable Mietspiegel exists, and it can only ever be a range with stated assumptions (section 7).
 
 ---
 
@@ -319,17 +320,113 @@ Recommendation: build for option A and keep `DATABASE_URL` as the only coupling,
 
 ---
 
-## 7. Suggested order of work
+## 7. Rent assessment: using knowledge of the German rental market
+
+Requirement added after the first draft: the service should know the German rental market (Mietspiegel and related sources) and advise whether the rent in a listing is too high.
+
+### 7.1 What "too high" can be measured against
+
+| Layer | Reference | Coverage | Availability |
+|---|---|---|---|
+| Legal status | Is the municipality subject to the Mietpreisbremse (§§ 556d ff. BGB)? Then the rent at the start of a tenancy may exceed the local comparative rent (ortsübliche Vergleichsmiete) by at most 10 %, subject to exceptions. | 752 municipalities in 14 federal states, 30.9 million inhabitants (BBSR, January 2026); the instrument runs until 2029-12-31. **[verified]** | BBSR publishes the municipality list as an XLSX file. One import, refreshed a few times a year. |
+| Local comparative rent | The city's Mietspiegel: a table or regression model giving a rent range by size, year of construction, location quality and fittings. | Cities above 50,000 inhabitants are obliged to have one since the 2022 reform. **[verified]** | No central or machine-readable source. Each city publishes its own PDF or web calculator with its own structure, renewed about every two years. For Berlin, the location quality (Wohnlage: einfach/mittel/gut) per address is open data (WFS, licence dl-de/zero-2.0); the rent table itself is a PDF. **[verified]** |
+| Existing rents | Census 2022: average net cold rent per m², down to grid cells, reference date 2022-05-15, open data with attribution. | Nationwide | Download from the Census atlas. Describes existing tenancies, not new lettings, and is ageing. **[partly verified: dataset exists; grid file for rents not inspected]** |
+| Asking rents | The service's own data: median €/m² per postcode or district and size band over the last 90 days. | Wherever the service crawls | Free by-product of the shared crawl; improves with every tenant and city. |
+
+Two further legal markers can be shown for orientation: rents more than 20 % above the comparative rent (§ 5 WiStG) and roughly 50 % above (§ 291 StGB, as applied by courts). I state these from general knowledge of the law and did not re-check them in this research.
+
+### 7.2 Hurdles specific to this feature
+
+1. **Mietspiegel are a per-city data project.** Every city needs its own model (table lookup or regression formula, its own feature list, its own location classification) and an update every two years. Realistic scope: start with one city, add others on demand.
+2. **Copyright.** OLG Stuttgart (14.07.2010, 4 U 24/10) held that a qualified Mietspiegel can be protected by copyright and is not an official work under § 5 UrhG; some cities state that theirs may only be used for personal purposes. Computing with the figures is a different act from republishing the document, but the terms of each city's Mietspiegel need to be read before its values are built in. Berlin's Wohnlage data is explicitly open.
+3. **Listings lack the inputs.** A Mietspiegel needs net cold rent, living space, year of construction, exact address and fittings. Result cards give price, size, rooms and district; the year of construction and fittings are on the detail page or in free text, the exact address is often withheld, and cold versus warm rent is not always labelled. Consequences: a second request per listing (only for listings that match a search), text extraction, and an output that is a range with a confidence level, not a single figure.
+4. **Exceptions are invisible in a listing.** The cap does not apply to dwellings first used and let after 2014-10-01 or after comprehensive modernisation, and a higher previous rent may be carried over; furnished and short-term lets follow their own rules. The service can only say "above the cap unless an exception applies" and name the exceptions that look plausible (for example: year of construction 2019 detected, "möbliert" detected).
+5. **Legal advice.** Individual legal advice is restricted by the Rechtsdienstleistungsgesetz. A non-binding calculator is on the safe side: the Federal Court of Justice accepted the rent calculator of wenigermiete.de, which gives the comparative rent "rein rechnerisch und unverbindlich" (BGH, 27.11.2019, VIII ZR 285/18). Wording should therefore be "orientation", state its assumptions, and point to a tenants' association for a binding assessment.
+6. **The law is moving.** A reform package (index rents, furnishing surcharges, short-term lets) was at draft stage in 2026 and an expert commission is due to report by the end of 2026. Thresholds, exceptions and validity periods must be versioned data, not constants in code.
+7. **Cost of language-model use** (see 7.4).
+
+### 7.3 Design
+
+Principle: every number comes from deterministic code and stored reference data; a language model is used only to read listing text and to phrase the explanation.
+
+Additional tables:
+
+```
+municipalities        ags, name, state, mietpreisbremse (bool), ordinance_valid_until
+rent_references       kind (mietspiegel/census/asking), geography, segment,
+                      low, mid, high, valid_from, valid_to, source
+listing_features      listing_id, cold_rent_cents, warm_rent_cents, built_year,
+                      furnished, index_or_graduated_rent, temporary, address_precision,
+                      wohnlage, method (parsed/llm), confidence
+assessments           listing_id, reference_id, comparative_low/mid/high, cap,
+                      delta_percent, verdict, confidence, assumptions, explanation
+```
+
+One module per city implements a behaviour, with the city's figures kept in a versioned data file:
+
+```elixir
+@callback applies?(municipality, date) :: boolean
+@callback required_features() :: [atom]
+@callback estimate(features) ::
+            {:ok, %{low: Money.t(), mid: Money.t(), high: Money.t(), assumed: [atom]}}
+            | {:insufficient, missing :: [atom]}
+```
+
+Pipeline extension, run only for listings that matched at least one search:
+
+```
+NotifyJob (unchanged, immediate)
+EnrichJob   detail page fetch → parse → feature extraction → listing_features
+AssessJob   pick best available reference (Mietspiegel > asking stats > census)
+            → assessment → editMessageText adds one line to the sent message
+```
+
+Sending first and adding the assessment by message edit keeps the time-to-notification unchanged.
+
+What the user sees:
+
+- One line on every listing, for example: `14.20 €/m² · district median 12.80 · Mietspiegel 8.90–11.40 · about 25 % above the cap (if no exception applies) · confidence: medium`.
+- A `Why?` button that returns the calculation: inputs used, inputs assumed, reference and its date, plausible exceptions, and the disclaimer.
+- A per-search setting: mark, mute or still deliver listings above a chosen threshold.
+- `/check <link or pasted text>` to assess any listing, including ones found elsewhere.
+- For Berlin, the Wohnlage is looked up per address through the city's WFS on demand and cached, so no bulk address import is needed. Where only the street or district is known, the estimate widens to cover the possible location classes.
+
+### 7.4 Language model
+
+Useful for two bounded tasks: extracting structured features from free listing text (year of construction, furnished, index or graduated rent, temporary let, flat swap, required housing entitlement certificate), and turning a computed assessment into a readable German explanation. A conversational "adviser" grounded in curated notes on tenancy law is possible later; it raises the legal-advice question in 7.2 more sharply than a calculator does.
+
+There is no official Anthropic SDK for Elixir, so the Messages API would be called over HTTP with `Req`, using structured outputs for the extraction.
+
+Order-of-magnitude cost, assuming 1,500 matched listings per month at about 1,500 input and 300 output tokens each, at list prices as of 2026-11 (output including thinking will be somewhat higher):
+
+| Model | Price per million tokens (in / out) | Per listing | Per month |
+|---|---|---|---|
+| Claude Haiku 5.5 | $0.10 / $0.50 | ≈ $0.0003 | ≈ $0.45 |
+| Claude Opus 5.5 | $4.00 / $20.00 | ≈ $0.012 | ≈ $18 |
+
+This is outside the Fly.io bill but inside the spirit of the $5 target. Parsing labelled fields first and calling a model only for what remains reduces the volume further.
+
+### 7.5 Stages
+
+1. Nationwide and cheap: price per m², own asking-rent median, Mietpreisbremse flag from the BBSR list.
+2. First city Mietspiegel model (Berlin suggests itself: open Wohnlage data, and the current example configuration targets Berlin), with detail-page enrichment and the `Why?` explanation.
+3. Text extraction and explanations by language model.
+4. Further cities, each after reading that city's terms of use.
+
+---
+
+## 8. Suggested order of work
 
 1. **Spikes before any product code** (each answers one open question):
    - Run Lightpanda against three candidate tier-2 pages; record success and peak memory.
    - Boot a bare Phoenix + Oban release next to PostgreSQL on a 512 MB Fly machine; record resident memory after 24 hours.
-   - Decide the ImmoScout24 question (section 8).
+   - Decide the ImmoScout24 question (section 9).
 2. **Core:** schema and scopes, source behaviour with the three tier-1 sources and fixtures, crawl pipeline, webhook, `/start` onboarding, notifications with buttons.
 3. **Product:** Mini App configuration UI, groups and topics, source-health alerts, admin dashboard.
-4. **Extensions:** Lightpanda tier with first sources, cross-portal duplicates, listing lifecycle edits, quiet hours and digests.
+4. **Market knowledge:** the stages in section 7.5.
+5. **Extensions:** Lightpanda tier with first sources, cross-portal duplicates, listing lifecycle edits, quiet hours and digests.
 
-## 8. Decisions needed
+## 9. Decisions needed
 
 | Decision | Options | My recommendation |
 |---|---|---|
@@ -337,6 +434,8 @@ Recommendation: build for option A and keep `DATABASE_URL` as the only coupling,
 | Who may use it | Invitation-only · open registration | Invitation-only. It bounds load, portal attention and legal exposure. |
 | Where the code lives | New repository · new branch here | New repository; nothing of the Node.js code carries over except the ideas, and this repository is a fork with MIT history. |
 | Telegram client | `ex_gram` · own thin client on `Req` | `ex_gram` for the API calls and its webhook Plug, own dispatch logic. |
+| First city for the Mietspiegel model | Berlin · another city | Berlin, unless you or your sister are searching elsewhere. |
+| Language model for extraction and explanations | None (parsing only) · Claude Haiku 5.5 · Claude Opus 5.5 | Your call, as it trades quality against a budget you set; the table in 7.4 shows what each costs. |
 
 ---
 
@@ -346,4 +445,5 @@ Recommendation: build for option A and keep `DATABASE_URL` as the only coupling,
 - Portals and comparable projects: https://github.com/flathunters/flathunter · https://github.com/orangecoding/fredy · https://github.com/orangecoding/fredy/blob/master/reverse-engineered-immoscout.md · https://github.com/orangecoding/fredy/blob/master/doc/providers.md · https://www.versicherungsbote.de/id/4948858/Immonet-Abschaltung-eroeffnet-Maklern-neue-SEO-Spielraeume/
 - Telegram: https://core.telegram.org/bots/api-changelog · https://core.telegram.org/bots/api · https://core.telegram.org/bots/faq · https://hex.pm/packages/ex_gram
 - Phoenix and Ecto: https://phoenix.hexdocs.pm/scopes.html · https://hexdocs.pm/ecto/multi-tenancy-with-foreign-keys.html · https://hexdocs.pm/ecto/multi-tenancy-with-query-prefixes.html
+- Rental market: https://www.bbsr.bund.de/BBSR/DE/forschung/fachbeitraege/wohnen-immobilien/mieten-preise/mietpreisbremse/01-start.html · https://www.bundesregierung.de/breg-de/aktuelles/verlaengerung-mietpreisbremse-2350648 · https://gdi.berlin.de/geonetwork/srv/api/records/eddbff85-7d58-37a3-9578-d68425654e24 · https://www.berlin.de/sen/wohnen/_assets/service/mietspiegel2024.pdf · https://zensus2022.de/EN/Census_results/02-release-of-results.html · https://haufe.de/recht/deutsches-anwalt-office-premium/urheberrechtsschutz-fuer-mietspiegel_idesk_PI17574_HI2645032.html · https://www.lto.de/recht/juristen/b/bgh-viii-zr-285-18-legal-tech-wenigermiete-de-inkassodienstleistung-weite-auslegung-abtretung-wirksam-rechtsdienstleistungsgesetz · https://www.bundesregierung.de/breg-de/aktuelles/reform-des-mietspiegels-1829154 · https://www.m3-saar.de/mietpreisbremse/
 - Fly.io: https://fly.io/pricing/ · https://docs.fly.io/about/pricing · https://fly.io/mpg/ · https://docs.fly.io/launch/autostop-autostart · https://dev.to/pavel-hostim/flyio-pricing-2026-what-changed-on-1-october-and-what-it-costs-in-europe-1pjl · https://community.fly.io/t/oom-on-small-elixir-phoenix-application/25850
